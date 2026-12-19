@@ -24,6 +24,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .index import Clauses, all_of, any_of, make_atom
+
 Predicate = Callable[[dict], bool]
 
 LEVELS = ["informational", "low", "medium", "high", "critical"]
@@ -31,6 +33,16 @@ LEVELS = ["informational", "low", "medium", "high", "critical"]
 
 class SigmaError(Exception):
     pass
+
+
+def _with_clauses(predicate: Predicate, clauses: Clauses) -> Predicate:
+    """Record what must be present in an event for predicate to be true, see index.py."""
+    predicate.clauses = clauses  # type: ignore[attr-defined]
+    return predicate
+
+
+def _clauses(predicate: Predicate) -> Clauses:
+    return getattr(predicate, "clauses", ())
 
 
 # --------------------------------------------------------------------------
@@ -118,8 +130,35 @@ def _wildcard_regex(pattern: str, mode: str) -> str:
     return "^" + body + "$"
 
 
+def _literal_runs(pattern: str) -> list[str]:
+    """Split a Sigma string at its wildcards and resolve escapes.
+
+    A backslash only escapes `*`, `?` and another backslash, so `\\\\*` is a
+    literal backslash followed by a wildcard.
+    """
+    runs, i = [""], 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\" and i + 1 < len(pattern) and pattern[i + 1] in "*?\\":
+            runs[-1] += pattern[i + 1]
+            i += 2
+            continue
+        if c in "*?":
+            runs.append("")
+        else:
+            runs[-1] += c
+        i += 1
+    return runs
+
+
 def _has_wildcards(s: str) -> bool:
-    return bool(re.search(r"(?<!\\)[*?]", s))
+    return len(_literal_runs(s)) > 1
+
+
+def _string_clauses(pattern: str) -> Clauses:
+    runs = _literal_runs(pattern)
+    atom = make_atom(max(runs, key=len), wildcards=len(runs) > 1)
+    return (frozenset([atom]),) if atom else ()
 
 
 def _unescape(s: str) -> str:
@@ -218,6 +257,10 @@ def compile_field(spec: FieldSpec) -> Predicate:
     if "base64offset" in mods and mode == "eq":
         mode = "contains"
 
+    plain = not any(m in mods for m in ("re", "cidr", "gt", "gte", "lt", "lte"))
+    value_clauses = [_string_clauses(_to_str(v)) if plain and v is not None else () for v in tvals]
+    clauses = all_of(value_clauses) if match_all else any_of(value_clauses)
+
     matchers: list[Callable[[Any], bool]] = []
     for v in tvals:
         if v is None:
@@ -268,7 +311,8 @@ def compile_field(spec: FieldSpec) -> Predicate:
             msg = ev.get("message") or ""
             res = (m(msg) for m in kw)
             return all(res) if match_all else any(res)
-        return keyword
+        keyword_clauses = [_string_clauses(_to_str(v)) for v in tvals if v is not None]
+        return _with_clauses(keyword, all_of(keyword_clauses) if match_all else any_of(keyword_clauses))
 
     def pred(ev):
         vals = _field_values(ev, name)
@@ -281,7 +325,7 @@ def compile_field(spec: FieldSpec) -> Predicate:
         if match_all:
             return all(one(m) for m in matchers)
         return any(one(m) for m in matchers)
-    return pred
+    return _with_clauses(pred, clauses)
 
 
 def _parse_key(key: str) -> tuple[str, list[str]]:
@@ -304,11 +348,11 @@ def compile_selection(sel: Any) -> Predicate:
                 raise SigmaError(f"unsupported modifier(s): {', '.join(bad)}")
             values = val if isinstance(val, list) else [val]
             preds.append(compile_field(FieldSpec(name or None, mods, values)))
-        return lambda ev: all(p(ev) for p in preds)
+        return _with_clauses(lambda ev: all(p(ev) for p in preds), all_of(map(_clauses, preds)))
     if isinstance(sel, list):
         if all(isinstance(x, dict) for x in sel):
             preds = [compile_selection(x) for x in sel]
-            return lambda ev: any(p(ev) for p in preds)
+            return _with_clauses(lambda ev: any(p(ev) for p in preds), any_of(map(_clauses, preds)))
         if all(not isinstance(x, (dict, list)) for x in sel):
             return compile_field(FieldSpec(None, [], sel))
         raise SigmaError("mixed list in selection")
@@ -362,7 +406,7 @@ class _CondParser:
         while self.peek() and self.peek().lower() == "or":
             self.take()
             right = self.term()
-            left = (lambda a, b: lambda ev: a(ev) or b(ev))(left, right)
+            left = _with_clauses((lambda a, b: lambda ev: a(ev) or b(ev))(left, right), any_of([_clauses(left), _clauses(right)]))
         return left
 
     def term(self) -> Predicate:
@@ -370,7 +414,7 @@ class _CondParser:
         while self.peek() and self.peek().lower() == "and":
             self.take()
             right = self.factor()
-            left = (lambda a, b: lambda ev: a(ev) and b(ev))(left, right)
+            left = _with_clauses((lambda a, b: lambda ev: a(ev) and b(ev))(left, right), all_of([_clauses(left), _clauses(right)]))
         return left
 
     def factor(self) -> Predicate:
@@ -400,9 +444,9 @@ class _CondParser:
                 raise SigmaError(f"no selection matches {target!r}")
             preds = [self.sels[n] for n in names]
             if low == "all":
-                return lambda ev: all(p(ev) for p in preds)
+                return _with_clauses(lambda ev: all(p(ev) for p in preds), all_of(map(_clauses, preds)))
             n_req = 1 if low == "any" else int(low)
-            return lambda ev: sum(1 for p in preds if p(ev)) >= n_req
+            return _with_clauses(lambda ev: sum(1 for p in preds if p(ev)) >= n_req, any_of(map(_clauses, preds)) if n_req else ())
         if tok in self.sels:
             return self.sels[tok]
         raise SigmaError(f"unknown selection {tok!r}")
@@ -431,6 +475,7 @@ class SigmaRule:
     name: str | None = None
     raw: dict = field(default_factory=dict)
     predicate: Predicate | None = None
+    clauses: Clauses = ()  # see index.py
     error: str | None = None
     enabled: bool = True
 
@@ -505,6 +550,7 @@ def compile_rule(doc: dict, path: str = "") -> SigmaRule:
             raise SigmaError("missing condition")
         sels = {k: compile_selection(v) for k, v in det.items() if k not in ("condition", "timeframe")}
         rule.predicate = compile_condition(str(cond), sels)
+        rule.clauses = _clauses(rule.predicate)
     except SigmaError as exc:
         rule.error = str(exc)
     except (re.error, ValueError) as exc:

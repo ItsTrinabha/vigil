@@ -40,6 +40,7 @@ class Settings:
     tls: bool = field(default_factory=lambda: _env_bool("TLS", True))
     tls_cert: str = field(default_factory=lambda: _env("TLS_CERT", ""))
     tls_key: str = field(default_factory=lambda: _env("TLS_KEY", ""))
+    publish_cert: str = field(default_factory=lambda: _env("PUBLISH_CERT", ""))  # copy the public certificate here
     public_url: str = field(default_factory=lambda: _env("PUBLIC_URL", ""))
 
     # Auth

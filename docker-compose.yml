@@ -7,13 +7,14 @@ x-python-image: &pyimg
 services:
   server:
     build: { context: ., dockerfile: server/Dockerfile, args: *pyimg }
-    image: vigil-server:1.0.0
+    image: vigil-server:1.1.0
     container_name: vigil-server
     hostname: vigil-server
     restart: unless-stopped
     env_file: .env
     environment:
       VIGIL_DATA_DIR: /data
+      VIGIL_PUBLISH_CERT: /cert/vigil.crt
       VIGIL_PUBLIC_URL: ${VIGIL_PUBLIC_URL:-https://localhost:8443}
     ports:
       - "${VIGIL_BIND:-127.0.0.1}:8443:8443"
@@ -21,6 +22,7 @@ services:
       - "${VIGIL_BIND:-127.0.0.1}:5514:5514/tcp"
     volumes:
       - vigil-data:/data
+      - vigil-cert:/cert
     read_only: true
     tmpfs: [/tmp]
     security_opt: ["no-new-privileges:true"]
@@ -30,7 +32,7 @@ services:
   # plus ./lab/logs which `./vigil.sh demo` fills with sample activity.
   agent:
     build: { context: ., dockerfile: agent/Dockerfile, args: *pyimg }
-    image: vigil-agent:1.0.0
+    image: vigil-agent:1.1.0
     container_name: vigil-agent
     restart: unless-stopped
     depends_on:
@@ -42,7 +44,7 @@ services:
     environment:
       VIGIL_SERVER: https://vigil-server:8443
       VIGIL_ENROLL_TOKEN: ${VIGIL_ENROLLMENT_TOKEN}
-      VIGIL_CA_FILE: /vigil-data/tls/vigil.crt
+      VIGIL_CA_FILE: /cert/vigil.crt
       VIGIL_HOSTNAME: ${VIGIL_AGENT_HOSTNAME:-docker-host}
       VIGIL_JOURNALD: "false"
       VIGIL_PROCESSES: ${VIGIL_AGENT_PROCESSES:-true}
@@ -52,11 +54,12 @@ services:
         /host/var/log/nginx/*access*.log:web, /host/var/log/apache2/*access*.log:web,
         /lab/auth.log, /lab/syslog:syslog, /lab/access.log:web
     volumes:
-      - vigil-data:/vigil-data:ro
+      - vigil-cert:/cert:ro  # only the public certificate, not the server's data
       - agent-state:/state
       - /var/log:/host/var/log:ro
       - ./lab/logs:/lab
 
 volumes:
   vigil-data:
+  vigil-cert:
   agent-state:

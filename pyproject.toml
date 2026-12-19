@@ -1,6 +1,6 @@
 [project]
 name = "vigil-siem"
-version = "1.0.0"
+version = "1.1.0"
 description = "Self-hosted SIEM: log agent, Sigma + correlation detection, ATT&CK mapping, UEBA and an analyst console"
 requires-python = ">=3.11"
 license = { text = "MIT" }

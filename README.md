@@ -1,5 +1,7 @@
 # Vigil SIEM
 
+[![ci](https://github.com/ItsTrinabha/vigil/actions/workflows/ci.yml/badge.svg)](https://github.com/ItsTrinabha/vigil/actions/workflows/ci.yml)
+
 A self-hosted security monitoring platform for Linux servers, web servers and Windows hosts. A lightweight agent collects
 logs, the server normalises them, runs **1,794 Sigma rules plus multi-stage correlation rules**, maps every alert to
 **MITRE ATT&CK**, enriches IPs with offline GeoIP and free threat-intel feeds, learns per-user and per-host
@@ -24,7 +26,7 @@ One command brings it up:
 
 | Area | Details |
 |---|---|
-| **Collection** | Single-file Python agent (stdlib only). Tails files with rotation and truncation handling, follows journald with a cursor, watches new processes through `/proc`, and reads Windows Event Logs (Security, System, Sysmon, PowerShell). Batches are gzip-compressed over HTTPS with a per-agent token and spooled to disk when the server is down, so delivery is at-least-once. Firewalls and appliances can send syslog to UDP/TCP 5514. |
+| **Collection** | Single-file Python agent (stdlib only). Tails files with rotation and truncation handling, follows journald with a cursor, watches new processes through `/proc`, and reads Windows Event Logs (Security, System, Sysmon, PowerShell). Batches are gzip-compressed over HTTPS with a per-agent token and spooled to disk when the server is down. The server saves each batch before acknowledging it and recognises retries, so every event is stored exactly once, even if the server is killed. Firewalls and appliances can send syslog to UDP/TCP 5514. |
 | **Parsing** | RFC 3164, RFC 5424 and ISO syslog; OpenSSH, PAM, sudo, su, useradd/usermod/groupadd, cron, UFW/iptables, systemd-logind; nginx/Apache combined and JSON access logs; auditd (multi-record assembly into process events); Windows XML events and Sysmon. Everything is normalised to ECS-style fields. |
 | **Detection** | An in-memory Sigma engine (all modifiers including `cidr`, `re`, `base64offset`, `windash`, `fieldref`, `exists`, numeric comparisons and the full condition grammar). Ships 1,794 SigmaHQ rules for Linux, web and Windows plus Vigil's own rules. |
 | **Correlation** | Sigma v2 correlation rules: `event_count`, `value_count`, `temporal` and `temporal_ordered`, with aliases and chaining. This is how Vigil detects brute force, password spraying, distributed brute force, port scans, "successful login after brute force" and "brute-forced account escalated to root". |
@@ -48,12 +50,13 @@ flowchart LR
   FW -- "syslog UDP/TCP 5514" --> SYS
 
   subgraph Server["Vigil server (FastAPI)"]
-    ING["/api/v1/ingest"] --> Q[(bounded queue)]
-    SYS["syslog receiver"] --> Q
+    ING["/api/v1/ingest"] --> Q[(saved queue<br/>SQLite)]
+    SYS["syslog receiver"] --> M[memory queue]
+    M --> N
     Q --> N["Normaliser<br/>syslog · sshd · sudo · auditd · nginx · Windows"]
     N --> E["Enrichment<br/>GeoIP · ASN · threat intel"]
     E --> DB[(SQLite WAL<br/>events + FTS5)]
-    E --> S["Sigma engine<br/>1,794 rules, bucketed by logsource"]
+    E --> S["Sigma engine<br/>1,794 rules behind a text index"]
     S --> C["Correlation engine<br/>count · distinct · ordered chains"]
     E --> U["UEBA<br/>per-user / per-host baselines"]
     S & C & U --> AM["Alert manager<br/>dedup · risk · ATT&CK · incidents"]
@@ -67,6 +70,16 @@ flowchart LR
 
 Design choices worth calling out:
 
+* **The rule index skips rules that cannot match.** Most rules need some fixed text to be present. Vigil works that out
+  for each rule and finds all such texts with one Aho-Corasick pass over the event, so about 16 rules run per Windows
+  process event, out of 1,190. A test runs 500 generated events through the index and through every rule, and the
+  results must be the same.
+* **An event survives a crash at any point.** Batches are saved before they are acknowledged, and leave the queue in the
+  same transaction that stores their events. After a restart, correlation state is rebuilt from recent events, and
+  events that were stored but not yet evaluated are evaluated.
+* **Event times are not trusted blindly.** Correlation orders matches by event time, so logs that arrive late still
+  count. Times in the future are replaced with the time of arrival, because a few forged ones could otherwise push real
+  events out of the window and hide an attack.
 * **Correlation happens in the stream.** Each Sigma match is fed to the correlation engine with its group-by values,
   so a chain like *failed logins → success → sudo to root* is detected as it happens, not by a periodic query.
 * **Base rules that only exist to feed correlations stay silent.** Without that, every single failed SSH login would
@@ -234,6 +247,21 @@ All settings are environment variables in `.env`:
 Behind a TLS-inspecting proxy, give the image build your proxy's CA:
 `docker build --secret id=ca,src=/path/ca.pem -f server/Dockerfile .`
 
+## Performance
+
+Events per second through the whole pipeline (parsing, GeoIP, storage, all rules, correlation, UEBA) on two cores of a
+2.1 GHz Intel Xeon:
+
+| Events | Version 1.0 | Version 1.1 |
+|---|---|---|
+| SSH logins | about 2,300 | about 5,900 |
+| Web requests | about 620 | about 4,800 |
+| Linux processes | about 1,800 | about 7,000 |
+| Windows processes (1,190 rules apply) | about 130 | about 2,400 |
+
+These are ordinary events, not attacks, sent in batches of 500 without network traffic. Alerts cost more than events
+that match nothing. Measure your own machine with `python scripts/benchmark.py`.
+
 ## Hunting with VQL
 
 ```text
@@ -275,16 +303,19 @@ tags: [attack.credential-access, attack.initial-access, attack.t1110, attack.t10
   Vigil's own console logins and enrollments run through the detection pipeline, so console brute force is detected too.
 * Each agent has its own revocable token, issued once against the enrollment token. TLS is on by default and the
   installer pins the server certificate by fingerprint.
+* A compromised host can lie about itself, but not about others. Agents cannot send ready-made events, take the name of
+  another active agent, or set reserved fields through JSON logs.
+* Uploads are limited while they are read and while they are decompressed, so a small gzip file cannot fill memory.
 * Search compiles to parameterised SQL; field names are validated against a strict pattern. The UI escapes all
   rendered data through a tagged-template helper.
 * The containers run read-only and non-root with all capabilities dropped. The agent keeps only `DAC_READ_SEARCH` and
-  `SYS_PTRACE`, which it needs to read logs and `/proc`.
+  `SYS_PTRACE`, which it needs to read logs and `/proc`. Of the server's files it sees only the public certificate.
 
 ## Tests
 
 ```bash
 pip install -r server/requirements.txt pytest httpx
-pytest -q          # 90 tests
+pytest -q          # 187 tests
 ```
 
 The tests cover parsers (every log family, malformed input), the Sigma engine (modifiers, condition grammar,
@@ -293,6 +324,13 @@ chains through the shipped rule set, including a "normal admin activity stays qu
 explainable login anomalies, impossible travel, decay, rare processes, volume spikes), search (SQL-injection
 resistance) and the HTTP API (auth, CSRF, roles, enrollment, ingest → alert → triage → incident close). The agent
 tests cover partial lines, rotation, truncation, checkpoints that advance only after delivery, and spool and replay.
+
+The reliability tests kill a real server with `kill -9` four times while it is receiving, and check that every accepted
+event is stored exactly once. They also cover full disks, duplicate batches, malformed log lines, forged events and
+decompression bombs.
+
+On every push, CI also starts the Docker deployment, replays the demo attacks, checks the alerts, and kills the server
+(`scripts/smoke_test.py`).
 
 ## What was verified, and limits
 
@@ -313,8 +351,11 @@ Not exercised here:
 
 Limits:
 
-* Vigil is a single-node SIEM sized for small fleets, roughly tens of hosts and a few hundred events per second on
-  SQLite.
+* Vigil is a single-node SIEM sized for small fleets, roughly tens of hosts. See [Performance](#performance).
+* Syslog has no acknowledgements, so messages received over syslog but not yet stored are lost if the server is killed.
+* Events are written to disk without forcing a flush each time. They survive a crash of Vigil, but a power cut can lose
+  the last moments.
+* Changing or reloading rules starts correlation windows afresh.
 * Rules that rely on Sigma's `expand` placeholders are not supported.
 
 ## Project layout
@@ -323,7 +364,7 @@ Limits:
 agent/          vigil_agent.py (collector), install.sh, systemd unit, Dockerfile
 server/vigil/   FastAPI app, pipeline, parsers/, detection/ (sigma, correlation, ueba), enrich/, static/ (console)
 server/rules/   vigil/ (own rules) and sigmahq/ (vendored SigmaHQ rules)
-scripts/        lab_replay.py (demo log generator)
+scripts/        lab_replay.py (demo log generator), benchmark.py, smoke_test.py (checks a Docker deployment)
 tests/          pytest suite
 ```
 

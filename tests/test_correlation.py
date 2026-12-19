@@ -89,7 +89,9 @@ def test_chained_correlation():
 
 def test_gc_drops_stale_groups():
     e = CorrelationEngine([corr(type="event_count", condition={"gte": 5})])
-    e.process(hit(0))
+    e.process(hit(0), now=0)
+    e.gc(now=200)
+    assert e._state["c1"]
     e.gc(now=10_000)
     assert e._state["c1"] == {}
 
@@ -137,3 +139,29 @@ def test_portscan_value_count(engine, normalizer):
     titles = _run(engine, normalizer, lines, path="/var/log/syslog")
     assert titles.count("Port Scan Against Host") == 1
 
+
+
+def test_late_logs_are_correlated_with_the_events_around_them():
+    """An agent catches up after an outage while another host is already current."""
+    e = CorrelationEngine([corr(type="event_count", condition={"gte": 3})])
+    assert not e.process(hit(10_000), now=10_000)
+    assert not e.process(hit(1_000), now=10_001)
+    assert not e.process(hit(1_100), now=10_002)
+    m = e.process(hit(1_050), now=10_003)
+    assert m and m[0].event_ids == [1000, 1050, 1100]
+
+
+def test_sequence_is_ordered_by_event_time_not_arrival():
+    c = compile_correlation({"title": "seq", "id": "s", "correlation": {
+        "type": "temporal_ordered", "rules": ["a", "b"], "group-by": ["user.name"], "timespan": "10m"}})
+    e = CorrelationEngine([c])
+    assert not e.process(Hit(("b",), 20, {"user.name": "x"}, [2]), now=30)
+    assert e.process(Hit(("a",), 10, {"user.name": "x"}, [1]), now=31)
+
+
+def test_group_memory_is_bounded(monkeypatch):
+    monkeypatch.setattr("vigil.detection.correlation.MAX_PER_GROUP", 50)
+    e = CorrelationEngine([corr(type="event_count", condition={"gte": 1000})])
+    for i in range(200):
+        e.process(hit(i / 10), now=i / 10)
+    assert len(e._state["c1"][("203.0.113.1",)]) == 50

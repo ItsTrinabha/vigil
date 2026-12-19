@@ -16,7 +16,7 @@ COPY server/vigil ./vigil
 COPY server/rules ./rules
 COPY agent/vigil_agent.py agent/install.sh agent/vigil-agent.service /opt/vigil/agent/
 
-RUN useradd --system --uid 10001 --home-dir /data vigil && mkdir -p /data && chown vigil /data
+RUN useradd --system --uid 10001 --home-dir /data vigil && mkdir -p /data /cert && chown vigil /data /cert
 USER vigil
 VOLUME /data
 EXPOSE 8443 5514/udp 5514/tcp

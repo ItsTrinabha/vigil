@@ -1,8 +1,8 @@
 """Detection engine: loads Sigma + correlation rules and evaluates events.
 
-Rules are bucketed by logsource so each event is only tested against the
-rules that can apply to it, which keeps throughput high with thousands of
-rules loaded.
+Each event is only tested against the rules that could match it, which the
+rule index (see index.py) finds in one pass over the event. This keeps
+throughput high with thousands of rules loaded.
 """
 from __future__ import annotations
 
@@ -15,7 +15,8 @@ from pathlib import Path
 import yaml
 
 from .correlation import CorrelationEngine, CorrelationRule, Hit, compile_correlation
-from .sigma import SigmaRule, compile_rule
+from .index import RuleIndex
+from .sigma import SigmaRule, _to_str, compile_rule
 
 try:
     _Loader = yaml.CSafeLoader
@@ -56,7 +57,7 @@ class DetectionEngine:
         self.rules: list[SigmaRule] = []
         self.correlations: list[CorrelationRule] = []
         self.corr_engine = CorrelationEngine([])
-        self._buckets: dict[tuple, list[SigmaRule]] = {}
+        self._index = RuleIndex([])
         self._silent: set[str] = set()
         self.report = LoadReport()
         self.stats: dict[str, int] = defaultdict(int)
@@ -111,13 +112,7 @@ class DetectionEngine:
         self.rules = uniq
         self.correlations = corrs
         self.corr_engine = CorrelationEngine(corrs)
-        buckets: dict[tuple, list[SigmaRule]] = defaultdict(list)
-        for r in uniq:
-            if r.predicate is None:
-                continue
-            ls = r.logsource
-            buckets[(ls.get("product"), ls.get("category"), ls.get("service"))].append(r)
-        self._buckets = dict(buckets)
+        self._index = RuleIndex([r for r in uniq if r.predicate is not None])
         # Base Sigma rules referenced only by non-generating correlations do not alert on
         # their own. Correlation results always alert, including chained ones.
         refs = self.corr_engine.referenced()
@@ -141,22 +136,14 @@ class DetectionEngine:
         return None
 
     # ------------------------------------------------------------- evaluate
-    def _candidates(self, ev: dict):
-        prod, cat, svcs = ev.get("log.product"), ev.get("log.category"), ev.get("log.services") or ()
-        for (p, c, s), rules in self._buckets.items():
-            if p and p != prod:
-                continue
-            if c and c != cat:
-                continue
-            if s and s not in svcs:
-                continue
-            yield from rules
-
-    def evaluate(self, ev: dict, event_id: int | None) -> list[Detection]:
+    def evaluate(self, ev: dict, event_id: int | None, now: float | None = None) -> list[Detection]:
         out: list[Detection] = []
         ids = [event_id] if event_id is not None else []
-        ts = float(ev.get("@timestamp") or time.time())
-        for rule in self._candidates(ev):
+        now = time.time() if now is None else now
+        # Nothing can happen in the future. Trusting such a time would let a
+        # sender with a wrong or forged clock disturb correlation windows.
+        ts = min(float(ev.get("@timestamp") or now), now)
+        for rule in self._index.candidates(ev, _to_str):
             if not rule.enabled:
                 continue
             try:
@@ -171,7 +158,7 @@ class DetectionEngine:
                 out.append(Detection(rule.id, rule.title, "sigma", rule.level, ev, ids, ts, ts,
                                      rule.tactics, rule.techniques, description=rule.description,
                                      details={"rule_path": Path(rule.path).name}))
-            for cm in self.corr_engine.process(Hit(keys, ts, ev, ids)):
+            for cm in self.corr_engine.process(Hit(keys, ts, ev, ids), now):
                 c = cm.rule
                 self.stats[c.id] += 1
                 out.append(Detection(c.id, c.title, "correlation", c.level, cm.event, cm.event_ids, cm.first_ts,

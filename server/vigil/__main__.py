@@ -5,6 +5,7 @@ import datetime
 import ipaddress
 import logging
 import socket
+from pathlib import Path
 
 import uvicorn
 
@@ -42,6 +43,14 @@ def ensure_self_signed(cert_path, key_path, hostnames: list[str]) -> None:
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
 
 
+def publish_certificate(cert: Path, target: Path) -> None:
+    """Copy the public certificate to where the bundled agent can read it. The
+    rename means the agent never sees a half-written file."""
+    partial = target.with_suffix(".tmp")
+    partial.write_bytes(cert.read_bytes())
+    partial.replace(target)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     s = get_settings()
@@ -50,10 +59,11 @@ def main() -> None:
         cert = s.tls_cert or str(s.data_dir / "tls" / "vigil.crt")
         key = s.tls_key or str(s.data_dir / "tls" / "vigil.key")
         if not s.tls_cert:
-            from pathlib import Path
             (s.data_dir / "tls").mkdir(exist_ok=True)
             names = ["vigil-server", "localhost", "127.0.0.1", socket.gethostname()]
             ensure_self_signed(Path(cert), Path(key), names)
+        if s.publish_cert:
+            publish_certificate(Path(cert), Path(s.publish_cert))
         ssl = {"ssl_certfile": cert, "ssl_keyfile": key}
     from .main import create_app
     uvicorn.run(create_app(s), host=s.host, port=s.port, log_level="info", proxy_headers=False,

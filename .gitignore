@@ -6,3 +6,5 @@ __pycache__/
 var/
 lab/logs/*
 !lab/logs/.gitkeep
+agent/vigil-ca.crt
+.coverage

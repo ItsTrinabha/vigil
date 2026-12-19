@@ -1,17 +1,34 @@
 name: ci
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
+        with: { python-version: "${{ matrix.python }}" }
       - run: pip install -r server/requirements.txt pytest httpx ruff
       - run: ruff check .
       - run: pytest -q
+
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: docker compose build
+      - run: ./vigil.sh up > /dev/null  # prints the generated password
+      - run: ./vigil.sh demo
+      - run: python3 scripts/smoke_test.py
+      - if: failure()
+        run: docker compose logs --tail=200

@@ -34,6 +34,15 @@ wait_healthy() {
   echo; echo "server did not become healthy; see ./vigil.sh logs" >&2; exit 1
 }
 
+# Lines written before the agent watches the files would be skipped as old.
+wait_for_agent() {
+  for _ in $(seq 1 60); do
+    docker exec vigil-agent test -f /state/ready 2>/dev/null && return 0
+    sleep 1
+  done
+  echo "the agent is not ready; see ./vigil.sh logs" >&2; exit 1
+}
+
 banner() {
   # shellcheck disable=SC1091
   . ./.env
@@ -60,6 +69,7 @@ case "${1:-up}" in
     banner ;;
   demo)
     ensure_env
+    wait_for_agent
     docker exec vigil-agent python lab_replay.py --dir /lab
     echo "Sample activity written to lab/logs. Alerts appear in the console within a few seconds." ;;
   status) compose ps ;;

@@ -119,3 +119,12 @@ def test_bundled_rule_sets_compile(engine_report):
     # Every vendored SigmaHQ rule and every Vigil rule must compile.
     assert engine_report.rules > 1500 and engine_report.correlations >= 8
     assert engine_report.errors == []
+
+
+def test_wildcard_after_an_escaped_backslash():
+    r"""In Sigma, `C:\\Temp\\*` ends in a literal backslash and then a wildcard."""
+    rule = compile_rule({"title": "t", "logsource": {}, "detection": {"a": {"Image": r"C:\\Temp\\*"}, "condition": "a"}})
+    assert rule.predicate({"Image": r"C:\Temp\evil.exe"})
+    assert not rule.predicate({"Image": r"C:\Temporary\evil.exe"})
+    literal = compile_rule({"title": "t", "logsource": {}, "detection": {"a": {"x": r"what\?"}, "condition": "a"}})
+    assert literal.predicate({"x": "what?"}) and not literal.predicate({"x": "whats"})

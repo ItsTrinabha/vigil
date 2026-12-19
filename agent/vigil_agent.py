@@ -37,7 +37,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+READY = "ready"  # this file exists in the state directory while log files are being watched
 log = logging.getLogger("vigil-agent")
 
 DEFAULT_FILES = [
@@ -272,6 +273,7 @@ class FileTailer:
             self.specs.append((path, stype or "auto"))
         self.shipper = shipper
         self.state_file = state_dir / "positions.json"
+        self.ready_file = state_dir / READY
         self.positions: dict[str, dict] = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
         self.open: dict[str, tuple] = {}  # path -> (fh, inode, sourcetype)
         self.start_at = start_at
@@ -333,6 +335,9 @@ class FileTailer:
             if time.time() - last_discover > 10 or initial:
                 for path, stype in list(self._discover()):
                     self._open(path, stype, initial)
+                if initial:
+                    # From here on, new lines in these files are noticed.
+                    self.ready_file.touch()
                 initial = False
                 last_discover = time.time()
             for path in list(self.open):
@@ -532,6 +537,8 @@ def main(argv=None) -> int:
         print("no server configured (VIGIL_SERVER or [server] url)", file=sys.stderr)
         return 2
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
+
+    (cfg.state_dir / READY).unlink(missing_ok=True)  # left by an earlier run
 
     shipper = Shipper(cfg)
     stop = threading.Event()

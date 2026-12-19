@@ -23,6 +23,7 @@
 - Saving a batch no longer blocks other requests.
 - The bundled agent waited forever when the server used its own certificate through `VIGIL_TLS_CERT`.
 - `./vigil.sh` was not executable in a fresh clone.
+- `./vigil.sh demo` right after `./vigil.sh up` could show nothing, because the agent was not watching the files yet.
 - The test suite failed outside the UTC time zone.
 
 ### Added

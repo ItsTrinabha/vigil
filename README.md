@@ -315,7 +315,7 @@ tags: [attack.credential-access, attack.initial-access, attack.t1110, attack.t10
 
 ```bash
 pip install -r server/requirements.txt pytest httpx
-pytest -q          # 187 tests
+pytest -q          # 188 tests
 ```
 
 The tests cover parsers (every log family, malformed input), the Sigma engine (modifiers, condition grammar,

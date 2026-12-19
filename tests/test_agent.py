@@ -5,6 +5,7 @@ import threading
 import urllib.error
 
 import vigil_agent as va
+from conftest import wait_for
 
 
 class FakeShipper:
@@ -150,3 +151,21 @@ def test_shipper_spools_when_server_down_and_drains_later(tmp_path):
     records = [r for batch in sent for r in batch["records"]]
     assert [r["line"] for r in records] == ["x", "y"] and all("_ack" not in r for r in records)
     assert not list((tmp_path / "spool").glob("*.json.gz"))
+
+
+def test_lines_written_once_ready_are_not_skipped(tmp_path):
+    log = tmp_path / "auth.log"
+    log.write_text("old\n")
+    shipper, state, stop = FakeShipper(), tmp_path / "state", threading.Event()
+    state.mkdir()
+    thread = threading.Thread(target=va.FileTailer([str(log)], shipper, state).run, args=(stop,))
+    thread.start()
+    try:
+        wait_for((state / va.READY).exists)
+        with log.open("a") as f:
+            f.write("new\n")
+        wait_for(lambda: shipper.records)
+    finally:
+        stop.set()
+        thread.join()
+    assert lines(shipper) == ["new"]

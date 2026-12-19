@@ -11,13 +11,17 @@
 
 Correlations can reference other correlations, which is how multi-stage
 chains such as "brute force -> successful login -> sudo to root" are built.
-State is kept in memory, bounded per group and pruned by timespan.
+State is kept in memory and bounded per group. Matches are ordered by event
+time, not arrival, so logs that arrive late (an agent catching up after an
+outage) are still correlated with the events around them.
 """
 from __future__ import annotations
 
 import re
 import threading
-from collections import defaultdict, deque
+import time
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -126,6 +130,21 @@ class Hit:
     event_ids: list[int]
 
 
+@dataclass(slots=True)
+class _Seen:
+    """One match remembered for a group."""
+    ts: float
+    ref: str
+    value: str | None
+    event_ids: list[int]
+    event: dict
+    arrived: float
+
+
+def _ts(seen: _Seen) -> float:
+    return seen.ts
+
+
 @dataclass
 class CorrelationMatch:
     rule: CorrelationRule
@@ -141,12 +160,16 @@ class CorrelationEngine:
     def __init__(self, rules: list[CorrelationRule]):
         self.rules = [r for r in rules if not r.error]
         self._lock = threading.Lock()
-        # rule.id -> group key -> deque[(ts, rule_ref, value, event_ids, event)]
-        self._state: dict[str, dict[tuple, deque]] = defaultdict(dict)
+        # rule.id -> group key -> matches ordered by event time
+        self._state: dict[str, dict[tuple, list[_Seen]]] = defaultdict(dict)
         self._by_ref: dict[str, list[CorrelationRule]] = defaultdict(list)
         for r in self.rules:
             for ref in r.rules:
                 self._by_ref[ref].append(r)
+
+    @property
+    def longest_timespan(self) -> float:
+        return max((r.timespan for r in self.rules), default=0.0)
 
     def referenced(self) -> set[str]:
         return set(self._by_ref)
@@ -164,7 +187,8 @@ class CorrelationEngine:
             vals.append(_to_str(v[0]))
         return tuple(vals)
 
-    def process(self, hit: Hit, _depth: int = 0) -> list[CorrelationMatch]:
+    def process(self, hit: Hit, now: float | None = None, _depth: int = 0) -> list[CorrelationMatch]:
+        now = time.time() if now is None else now
         out: list[CorrelationMatch] = []
         seen: set[str] = set()
         for ref in hit.rule_keys:
@@ -172,16 +196,16 @@ class CorrelationEngine:
                 if rule.id in seen or not rule.enabled:
                     continue
                 seen.add(rule.id)
-                m = self._feed(rule, ref, hit)
+                m = self._feed(rule, ref, hit, now)
                 if m:
                     out.append(m)
         if _depth < 4:  # chained correlations
             for m in list(out):
                 keys = tuple(k for k in (m.rule.name, m.rule.id) if k)
-                out.extend(self.process(Hit(keys, m.last_ts, m.event, m.event_ids), _depth + 1))
+                out.extend(self.process(Hit(keys, m.last_ts, m.event, m.event_ids), now, _depth + 1))
         return out
 
-    def _feed(self, rule: CorrelationRule, ref: str, hit: Hit) -> CorrelationMatch | None:
+    def _feed(self, rule: CorrelationRule, ref: str, hit: Hit, now: float) -> CorrelationMatch | None:
         key = self._group_values(rule, ref, hit.event)
         if key is None:
             return None
@@ -195,55 +219,86 @@ class CorrelationEngine:
             if not v or v[0] in (None, ""):
                 return None
             value = _to_str(v[0])
+        seen = _Seen(hit.ts, ref, value, hit.event_ids, hit.event, now)
         with self._lock:
-            groups = self._state[rule.id]
-            dq = groups.get(key)
-            if dq is None:
-                dq = groups[key] = deque(maxlen=MAX_PER_GROUP)
-            dq.append((hit.ts, ref, value, hit.event_ids, hit.event))
-            newest = max(x[0] for x in dq)
-            while dq and dq[0][0] < newest - rule.timespan:
-                dq.popleft()
-            fired, details = self._evaluate(rule, dq)
-            if not fired:
+            items = self._state[rule.id].setdefault(key, [])
+            position = self._remember(items, seen, rule.timespan)
+            found = self._find_window(rule, items, position)
+            if not found:
                 return None
-            items = list(dq)
-            dq.clear()
+            start, end, details = found
+            window = items[start:end]
+            del items[:end]
         group = dict(zip(rule.group_by, key, strict=True))
-        ev = dict(items[-1][4])
-        ev.update(group)
-        ids: list[int] = []
-        for it in items:
-            for i in it[3]:
-                if i not in ids:
-                    ids.append(i)
-        return CorrelationMatch(rule, group, min(i[0] for i in items), max(i[0] for i in items), ids[-500:], ev, details)
+        ev = {**window[-1].event, **group}
+        ids = list(dict.fromkeys(i for item in window for i in item.event_ids))
+        return CorrelationMatch(rule, group, window[0].ts, window[-1].ts, ids[-500:], ev, details)
 
-    def _evaluate(self, rule: CorrelationRule, dq: deque) -> tuple[bool, dict]:
+    @staticmethod
+    def _remember(items: list[_Seen], seen: _Seen, timespan: float) -> int:
+        """Insert in time order and return the position.
+
+        Old entries are dropped only once they are outside the window by both
+        event time and arrival time. During a catch-up everything arrives at
+        once with old event times, and dropping by event time alone would let
+        one current event push the whole backlog out.
+        """
+        newest = max(seen.ts, items[-1].ts) if items else seen.ts
+        expired = 0
+        for item in items:
+            if item.ts >= newest - timespan or item.arrived >= seen.arrived - timespan:
+                break
+            expired += 1
+        if len(items) - expired >= MAX_PER_GROUP:
+            expired += 1
+        del items[:expired]
+        position = bisect_right(items, seen.ts, key=_ts)
+        items.insert(position, seen)
+        return position
+
+    def _find_window(self, rule: CorrelationRule, items: list[_Seen], position: int) -> tuple[int, int, dict] | None:
+        """Find a window that includes the new entry and satisfies the rule.
+
+        The new entry is usually the latest, which leaves one window to check.
+        """
+        latest = items[position].ts + rule.timespan
+        for last in range(position, len(items)):
+            if items[last].ts > latest:
+                break
+            start = bisect_left(items, items[last].ts - rule.timespan, key=_ts)
+            fired, details = self._evaluate(rule, items, start, last + 1)
+            if fired:
+                return start, last + 1, details
+        return None
+
+    def _evaluate(self, rule: CorrelationRule, items: list[_Seen], start: int, end: int) -> tuple[bool, dict]:
         if rule.type == "event_count":
-            n = len(dq)
+            n = end - start
             return _cond_ok(rule.condition, n), {"event_count": n}
+        window = items[start:end]
         if rule.type == "value_count":
-            distinct = {x[2] for x in dq}
+            distinct = {x.value for x in window}
             n = len(distinct)
             return _cond_ok(rule.condition, n), {"value_count": n, "field": rule.condition["field"],
                                                  "values": sorted(distinct)[:50]}
         refs_needed = rule.rules
         if rule.type == "temporal":
-            present = {x[1] for x in dq}
+            present = {x.ref for x in window}
             ok = all(r in present for r in refs_needed)
-            return ok, {"sequence": [x[1] for x in dq][-20:]}
+            return ok, {"sequence": [x.ref for x in window][-20:]}
         # temporal_ordered: each referenced rule appears after the previous one
         idx = 0
-        for item in sorted(dq, key=lambda x: x[0]):
-            if idx < len(refs_needed) and item[1] == refs_needed[idx]:
+        for item in window:
+            if idx < len(refs_needed) and item.ref == refs_needed[idx]:
                 idx += 1
         return idx == len(refs_needed), {"sequence": refs_needed}
 
     def gc(self, now: float) -> None:
-        """Drop groups whose newest entry is older than the rule timespan."""
+        """Forget groups that have received nothing for a whole timespan."""
         with self._lock:
             for rule in self.rules:
                 groups = self._state.get(rule.id, {})
-                for k in [k for k, dq in groups.items() if not dq or dq[-1][0] < now - rule.timespan]:
-                    groups.pop(k, None)
+                idle = [key for key, items in groups.items()
+                        if not items or max(item.arrived for item in items[-50:]) < now - rule.timespan]
+                for key in idle:
+                    del groups[key]

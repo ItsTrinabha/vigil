@@ -20,7 +20,9 @@ from .notify import Notifier
 from .pipeline import Batch, Pipeline
 
 log = logging.getLogger("vigil")
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+# How long to remember accepted batches, so that late retries are recognised.
+SEEN_KEEP_S = 7 * 86400
 
 
 class Broadcaster:
@@ -94,6 +96,7 @@ class Vigil:
         self.notifier.stop()
         if self.ueba:
             self.ueba.save()
+        self.db.close()
 
     def self_event(self, action: str, outcome: str, user: str | None, ip: str | None, **extra) -> None:
         """Feed Vigil's own security events (console logins, admin changes) through the pipeline."""
@@ -101,7 +104,7 @@ class Vigil:
                   "event.category": "authentication" if "login" in action else "configuration", "event.action": action,
                   "event.outcome": outcome, "user.name": user, "source.ip": ip,
                   "message": f"vigil {action} user={user} src={ip} outcome={outcome}", **extra}
-        self.pipeline.submit(Batch([{"type": "event", "fields": fields}], "vigil", None))
+        self.pipeline.submit(Batch([{"type": "event", "fields": fields}], "vigil", None, trusted=True))
 
     # ---------------------------------------------------------- maintenance
     def _maintenance(self) -> None:
@@ -141,6 +144,7 @@ class Vigil:
                               (cutoff,)).rowcount
             if n < 5000:
                 break
+        self.db.execute("DELETE FROM ingest_seen WHERE ts < ?", (time.time() - SEEN_KEEP_S,))
         self.db.execute("DELETE FROM stats_minute WHERE minute < ?", (int(cutoff // 60),))
 
 

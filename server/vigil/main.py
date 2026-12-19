@@ -1,12 +1,12 @@
 """HTTP API and web UI."""
 
 import asyncio
-import gzip
 import ipaddress
 import json
 import logging
 import re
 import time
+import zlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -15,6 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from . import search as vql
 from .app import VERSION, Vigil, start_syslog
@@ -23,13 +24,50 @@ from .db import loads
 from .detection.correlation import compile_correlation
 from .detection.sigma import compile_rule
 from .enrich import attack
-from .pipeline import Batch
 
 log = logging.getLogger("vigil.api")
 STATIC = Path(__file__).parent / "static"
 COOKIE = "vigil_session"
 RANGES = {"15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d": 2592000}
 MAX_INGEST_BYTES = 10 * 1024 * 1024
+MAX_INGEST_JSON_BYTES = 40 * 1024 * 1024
+
+
+async def read_limited(request: Request, limit: int) -> bytes:
+    """Read a body, giving up as soon as it is too large."""
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            raise HTTPException(413, "batch too large")
+    return bytes(body)
+
+
+def gunzip_limited(data: bytes, limit: int) -> bytes:
+    """Decompress without ever holding more than `limit` bytes of output. A few
+    hundred kilobytes of gzip can otherwise expand to gigabytes."""
+    unzip = zlib.decompressobj(wbits=31)
+    try:
+        out = unzip.decompress(data, limit + 1)
+    except zlib.error:
+        raise HTTPException(400, "bad gzip body") from None
+    if len(out) > limit:
+        raise HTTPException(413, "batch too large")
+    if not unzip.eof or unzip.unused_data:
+        raise HTTPException(400, "bad gzip body")
+    return out
+
+
+def parse_batch(raw: bytes) -> tuple[str, int, int]:
+    """Check an agent's batch and return its host, timezone offset and size."""
+    try:
+        body = json.loads(raw)
+        records, tz = body["records"], int(body.get("tz_offset") or 0)
+        if not isinstance(records, list) or abs(tz) > 86400:
+            raise ValueError
+        return str(body.get("host") or "")[:255], tz, len(records)
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise HTTPException(400, "expected JSON {records: [...]}") from None
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -121,6 +159,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "# TYPE vigil_events_processed_total counter", f"vigil_events_processed_total {p.processed}",
             "# TYPE vigil_detections_total counter", f"vigil_detections_total {p.detections}",
             "# TYPE vigil_pipeline_errors_total counter", f"vigil_pipeline_errors_total {p.errors}",
+            "# TYPE vigil_pipeline_dropped_batches_total counter", f"vigil_pipeline_dropped_batches_total {p.dropped}",
             "# TYPE vigil_pipeline_queue_depth gauge", f"vigil_pipeline_queue_depth {p.q.qsize()}",
             "# TYPE vigil_events_per_second gauge", f"vigil_events_per_second {p.eps()}",
             "# TYPE vigil_rules_loaded gauge", f"vigil_rules_loaded {vigil.engine.report.rules + vigil.engine.report.correlations}",
@@ -219,31 +258,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db.audit("agent", "agent_enrolled", res["agent_id"], {"hostname": body.hostname, "ip": client_ip(request)})
         return res
 
+    def batch_host(a: dict, claimed: str) -> str:
+        """The host name to record for an agent's events.
+
+        An agent may follow a rename of its own machine, but may not take the
+        name of another active agent.
+        """
+        if not claimed or claimed == a["hostname"]:
+            return a["hostname"]
+        if db.query_one("SELECT 1 FROM agents WHERE hostname=? AND status='active' AND id != ?", (claimed, a["id"])):
+            log.warning("agent %s (%s) tried to report as %s", a["id"], a["hostname"], claimed)
+            return a["hostname"]
+        db.audit("agent", "agent_renamed", a["id"], {"from": a["hostname"], "to": claimed})
+        return claimed
+
+    def accept_batch(raw: bytes, compressed: bool, a: dict, ip: str) -> dict:
+        if compressed:
+            raw = gunzip_limited(raw, MAX_INGEST_JSON_BYTES)
+        claimed, tz, records = parse_batch(raw)
+        if not vigil.pipeline.submit_saved(raw, batch_host(a, claimed), a["id"], tz, records, ip):
+            raise HTTPException(429, "pipeline busy, retry later")
+        return {"accepted": records}
+
     @app.post("/api/v1/ingest")
     async def ingest(request: Request, a: dict = Depends(agent)):
-        raw = await request.body()
-        if len(raw) > MAX_INGEST_BYTES:
-            raise HTTPException(413, "batch too large")
-        if request.headers.get("content-encoding") == "gzip":
-            try:
-                raw = gzip.decompress(raw)
-            except OSError:
-                raise HTTPException(400, "bad gzip body") from None
-            if len(raw) > 8 * MAX_INGEST_BYTES:
-                raise HTTPException(413, "batch too large")
-        try:
-            body = json.loads(raw)
-            records = body["records"]
-            assert isinstance(records, list)
-        except Exception:
-            raise HTTPException(400, "expected JSON {records: [...]}") from None
-        host = str(body.get("host") or a["hostname"])[:255]
-        tz = int(body.get("tz_offset") or 0)
-        if not vigil.pipeline.submit(Batch(records[:20000], host, a["id"], tz)):
-            raise HTTPException(429, "pipeline busy, retry later")
-        db.execute("UPDATE agents SET last_seen=?, events_received=events_received+?, hostname=?, ip=? WHERE id=?",
-                   (time.time(), len(records), host, client_ip(request), a["id"]))
-        return {"accepted": len(records)}
+        raw = await read_limited(request, MAX_INGEST_BYTES)
+        compressed = request.headers.get("content-encoding") == "gzip"
+        # Parsing and saving take time, so keep them off the event loop.
+        return await run_in_threadpool(accept_batch, raw, compressed, a, client_ip(request))
 
     @app.post("/api/v1/heartbeat")
     async def heartbeat(request: Request, a: dict = Depends(agent)):

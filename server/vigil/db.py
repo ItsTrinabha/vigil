@@ -166,6 +166,22 @@ CREATE TABLE IF NOT EXISTS rule_state (
     enabled INTEGER NOT NULL DEFAULT 1
 );
 
+-- Batches accepted from agents but not yet stored as events.
+CREATE TABLE IF NOT EXISTS ingest_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    received_ts REAL NOT NULL,
+    host TEXT,
+    agent_id TEXT,
+    tz_offset INTEGER NOT NULL DEFAULT 0,
+    body BLOB NOT NULL                 -- gzip-compressed JSON as sent by the agent
+);
+
+-- Recently accepted batches, so a batch an agent sends twice is stored once.
+CREATE TABLE IF NOT EXISTS ingest_seen (
+    digest BLOB PRIMARY KEY,
+    ts REAL NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS stats_minute (
     minute INTEGER PRIMARY KEY,
     events INTEGER NOT NULL DEFAULT 0
@@ -242,6 +258,7 @@ class Database:
         )
 
     def close(self) -> None:
+        """Close the writer. Reader connections close with their threads."""
         self._writer.close()
 
 

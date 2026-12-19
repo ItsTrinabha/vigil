@@ -44,7 +44,12 @@ class Normalizer:
 
     # ------------------------------------------------------------------
     def parse(self, record: dict, host: str | None = None, agent_id: str | None = None,
-              tz_offset: int = 0) -> list[Event]:
+              tz_offset: int = 0, trusted: bool = False) -> list[Event]:
+        """Turn one record into events.
+
+        Only trusted records (Vigil's own) may arrive already normalised.
+        Otherwise a compromised host could forge events about other hosts.
+        """
         rtype = record.get("type", "file")
         try:
             if rtype == "journald":
@@ -53,8 +58,10 @@ class Normalizer:
                 events = [self._process(record.get("data") or {}, host)]
             elif rtype == "wineventlog":
                 events = self._windows(record, host)
-            elif rtype == "event":  # already-normalised (e.g. Vigil's own audit events)
+            elif rtype == "event" and trusted:
                 events = [dict(record.get("fields") or {})]
+            elif rtype == "event":  # keep the attempt as plain text, for investigation
+                events = [self._raw(json.dumps(record.get("fields"))[:8192], host, error="untrusted normalised event")]
             else:
                 events = self._line(record, host, tz_offset)
         except Exception as exc:  # never drop a record because a parser failed
@@ -110,9 +117,11 @@ class Normalizer:
         if st == "json":
             try:
                 d = json.loads(line)
-                return [{"message": line, **{str(k): v for k, v in d.items() if isinstance(v, (str, int, float, bool))}}]
             except ValueError:
+                d = None
+            if not isinstance(d, dict):
                 return [self._raw(line, host)]
+            return [{"message": line, **_json_fields(d)}]
         return [self._syslog_line(line, host, tz_offset, record.get("type") == "syslog")]
 
     def _syslog_line(self, line: str, host: str | None, tz_offset: int, network: bool = False) -> Event:
@@ -219,6 +228,23 @@ class Normalizer:
                      "log.services": [ls["service"]] if ls["service"] else [], "log.category": ls["category"],
                      "message": record.get("message") or _win_message(f), **f}
         return [ev]
+
+
+def _json_fields(d: dict) -> Event:
+    """Top-level fields of a JSON log line.
+
+    The application that wrote the line does not get to decide which host it
+    came from or what Vigil knows about it, so such fields are kept under
+    `reported.` instead.
+    """
+    fields: Event = {}
+    for key, value in d.items():
+        if not isinstance(value, (str, int, float, bool)):
+            continue
+        name = str(key)
+        reserved = name in ("host.name", "agent.id") or name.startswith(("vigil.", "threat.indicator."))
+        fields[f"reported.{name}" if reserved else name] = value
+    return fields
 
 
 def _win_message(f: dict) -> str:

@@ -8,7 +8,7 @@ from conftest import ENROLL, wait_for
 
 
 def lines_bruteforce(ip="203.0.113.77", n=12):
-    now = time.strftime("%b %e %H:%M:%S", time.localtime(time.time() - 60))
+    now = time.strftime("%b %e %H:%M:%S", time.gmtime(time.time() - 60))  # no tz_offset is sent, so UTC
     return [f"{now} api-host sshd[{i}]: Failed password for invalid user u{i} from {ip} port {40000 + i} ssh2" for i in range(n)]
 
 
